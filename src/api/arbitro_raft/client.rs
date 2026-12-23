@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::{LogIndex, RaftError};
 
-use super::slot::{Slot, SlotId, SlotRegistry, SLOT_PENDING};
+use super::slot::{SlotId, SlotRegistry};
 
 // ---------------------------------------------------------------------------
 // Internal wire types — not exposed; ClientHandle is the public surface.
@@ -42,18 +42,14 @@ impl Future for WriteFuture {
     type Output = Result<LogIndex, RaftError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let slot = self.registry.get(self.id);
-        let v = slot.state.load(std::sync::atomic::Ordering::Acquire);
-        if v != SLOT_PENDING {
-            return Poll::Ready(Slot::decode(v));
+        if let Some(answer) = self.registry.answer(self.id) {
+            return Poll::Ready(answer);
         }
-        slot.waker.register(cx.waker());
+        self.registry.waker(self.id).register(cx.waker());
         // Re-check after registration to close the register → store race.
-        let v = slot.state.load(std::sync::atomic::Ordering::Acquire);
-        if v != SLOT_PENDING {
-            return Poll::Ready(Slot::decode(v));
-        }
-        Poll::Pending
+        self.registry
+            .answer(self.id)
+            .map_or(Poll::Pending, Poll::Ready)
     }
 }
 
@@ -102,6 +98,10 @@ impl ClientHandle {
     /// Errors: [`RaftError::Overloaded`] when the bounded mailbox is full
     /// (retryable backpressure, nothing enqueued); a `Transport` error once
     /// the node has stopped.
+    ///
+    /// A node that does not lead keeps the write until it does. Dropping the
+    /// future (a timeout) takes back a write that is still kept; one the
+    /// leader has already replicated may commit all the same.
     #[inline]
     pub async fn write(&self, payload: &[u8]) -> Result<LogIndex, RaftError> {
         self.write_bytes(Bytes::copy_from_slice(payload)).await

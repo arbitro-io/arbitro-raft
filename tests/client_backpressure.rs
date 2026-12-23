@@ -103,33 +103,71 @@ async fn full_mailbox_rejects_fast_with_retryable_overloaded() {
 // 2. Happy path: both entry points still commit through the bounded mailbox.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn happy_path_write_and_zero_copy_write_bytes_still_commit() {
-    // Live 3-node cluster over the routed in-memory hub — the same shape the
-    // membership/drain suites use — so quorum acks flow and commits resolve.
+/// Three nodes over the routed in-memory hub, the shape the membership/drain
+/// suites use, so quorum acks flow and commits resolve. Not driven yet.
+fn three_nodes() -> Vec<(a7::SharedRaft, a7::TestStorage)> {
     let hub = Arc::new(a7::NetworkHub::new());
     let peers = [1u64, 2, 3];
-    let nodes: Vec<a7::SharedRaft> = peers
-        .iter()
-        .map(|&id| a7::boot_node_with_storage(hub.clone(), id, &peers, a7::TestStorage::default()))
-        .collect();
-    let _drivers = a7::AbortOnDrop {
-        handles: nodes.iter().cloned().map(a7::spawn_driver).collect(),
+    let boot = |&id: &u64| {
+        let storage = a7::TestStorage::default();
+        (
+            a7::boot_node_with_storage(hub.clone(), id, &peers, storage.clone()),
+            storage,
+        )
     };
+    peers.iter().map(boot).collect()
+}
 
-    let mut leader = None;
+fn drive(nodes: &[(a7::SharedRaft, a7::TestStorage)]) -> a7::AbortOnDrop {
+    let driven = nodes.iter().map(|(node, _)| a7::spawn_driver(node.clone()));
+    a7::AbortOnDrop {
+        handles: driven.collect(),
+    }
+}
+
+async fn leader_of(nodes: &[(a7::SharedRaft, a7::TestStorage)]) -> a7::SharedRaft {
     for _ in 0..200 {
-        for node in &nodes {
+        for (node, _) in nodes {
             if node.lock().await.role() == Role::Leader {
-                leader = Some(node.clone());
+                return node.clone();
             }
-        }
-        if leader.is_some() {
-            break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let leader = leader.expect("a leader must emerge");
+    panic!("a leader must emerge");
+}
+
+/// Whoever gave up was not told that it happened, and may have done something
+/// else since. A node that does not lead keeps what it was asked for until it
+/// does, which can be much later.
+#[tokio::test]
+async fn a_write_that_was_given_up_on_is_never_proposed() {
+    let nodes = three_nodes();
+    for (node, _) in &nodes {
+        let asked = node.lock().await.client_handle();
+        assert!(
+            asked.write(b"given up").now_or_never().is_none(),
+            "nobody leads yet"
+        );
+    }
+    let _drivers = drive(&nodes);
+    let handle = leader_of(&nodes).await.lock().await.client_handle();
+    let written = tokio::time::timeout(Duration::from_secs(5), handle.write(b"wanted")).await;
+    written.expect("it must not hang").expect("it must commit");
+    for (_, storage) in &nodes {
+        let log = storage.log_triples();
+        assert!(
+            log.iter().all(|(_, _, payload)| payload != b"given up"),
+            "{log:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn happy_path_write_and_zero_copy_write_bytes_still_commit() {
+    let nodes = three_nodes();
+    let _drivers = drive(&nodes);
+    let leader = leader_of(&nodes).await;
     let handle = leader.lock().await.client_handle();
 
     let copied = tokio::time::timeout(Duration::from_secs(5), handle.write(b"copied slice"))

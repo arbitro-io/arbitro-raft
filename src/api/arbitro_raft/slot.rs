@@ -1,3 +1,22 @@
+//! Slots — where a writer waits for its entry to be committed.
+//!
+//! Like `oneshot::channel`, without an allocation per write: the raft task
+//! stores the answer in an atomic and wakes the writer.
+//!
+//! A slot is of one writer from [`SlotRegistry::lease`] until that writer
+//! calls [`SlotRegistry::release`]. The top two bits of `state` say how far it
+//! is, the rest belongs to them:
+//!
+//! | tag             | rest       |                                          |
+//! |-----------------|------------|------------------------------------------|
+//! | `WAITING` (0)   | generation | the writer waits                         |
+//! | `COMMITTED`     | `LogIndex` | answered                                 |
+//! | `NOT_LEADER`    |            | answered: it was not committed           |
+//! | `FREE`          | generation | nobody's                                 |
+//!
+//! A writer that gave up leaves its proposal behind. The generation tells that
+//! one from the writer that has the slot next.
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -5,82 +24,19 @@ use futures::task::AtomicWaker;
 
 use crate::{LogIndex, RaftError};
 
-// ---------------------------------------------------------------------------
-// Slot — lock-free single-use notification primitive.
-//
-// Replaces oneshot::channel for commit notifications. The raft task stores
-// the committed LogIndex via an atomic and wakes the waiting client task.
-// No mutex, no Arc<Mutex<Option<T>>> — just a few word-sized fields.
-//
-// `state` encoding — the top two bits act as a tag so a committed LogIndex
-// can never collide with a sentinel (previously `index.0 == u64::MAX` was
-// misread as SLOT_NOT_LEADER):
-//   SLOT_PENDING (0)                    — not yet committed
-//   bit 63 set                          — leader stepped down before commit
-//   bit 62 set, low 62 bits = LogIndex  — committed
-//
-// `generation` guards against slot reuse. A cancelled WriteFuture's Drop
-// releases its slot back to the free pool while the matching ClientProposal
-// may still be sitting in the raft task's mpsc channel. If lease() hands
-// that slot to a different writer before the stale proposal is processed,
-// notify_committed must not deliver the old commit to the new lessee — the
-// generation check (via SlotRef) is what catches exactly this case.
-// ---------------------------------------------------------------------------
-
-pub(super) const SLOT_PENDING: u64 = 0;
-
-const TAG_NOT_LEADER: u64 = 1 << 63;
-const TAG_COMMITTED: u64 = 1 << 62;
-const INDEX_MASK: u64 = TAG_COMMITTED - 1;
+const COMMITTED: u64 = 1 << 62;
+const NOT_LEADER: u64 = 2 << 62;
+const FREE: u64 = 3 << 62;
+const TAG: u64 = 3 << 62;
 
 #[repr(C, align(64))]
-pub(super) struct Slot {
-    pub(super) state: AtomicU64,
-    pub(super) waker: AtomicWaker,
-    generation: AtomicU64,
+struct Slot {
+    state: AtomicU64,
+    waker: AtomicWaker,
 }
 
-impl Default for Slot {
-    fn default() -> Self {
-        Self {
-            state: AtomicU64::new(SLOT_PENDING),
-            waker: AtomicWaker::new(),
-            generation: AtomicU64::new(0),
-        }
-    }
-}
-
-impl Slot {
-    #[inline]
-    fn store_committed(&self, index: LogIndex) {
-        debug_assert!(index.0 <= INDEX_MASK, "LogIndex exceeds encodable range");
-        self.state
-            .store(TAG_COMMITTED | (index.0 & INDEX_MASK), Ordering::Release);
-        self.waker.wake();
-    }
-
-    #[inline]
-    fn store_error(&self) {
-        self.state.store(TAG_NOT_LEADER, Ordering::Release);
-        self.waker.wake();
-    }
-
-    #[inline]
-    pub(super) fn decode(v: u64) -> Result<LogIndex, RaftError> {
-        if v & TAG_NOT_LEADER != 0 {
-            Err(RaftError::NotLeader { leader_hint: None })
-        } else {
-            Ok(LogIndex(v & INDEX_MASK))
-        }
-    }
-}
-
-/// Opaque identifier for a leased notification slot.
-///
-/// Packs the arena index and a per-slot generation counter into a single
-/// u64 so it stays trivially `Copy` and callers never see the internal
-/// shape. The generation half is what lets [`SlotRegistry`] tell a stale,
-/// cancelled waiter apart from the slot's current occupant after reuse.
+/// Opaque identifier for a leased notification slot: the arena index, and
+/// which of its leases this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotId(u64);
 
@@ -111,6 +67,12 @@ impl SlotId {
     pub fn from_u64(v: u64) -> Self {
         Self(v)
     }
+
+    /// The state of the slot while its writer waits.
+    #[inline]
+    fn waiting(self) -> u64 {
+        self.generation() as u64
+    }
 }
 
 #[repr(align(64))]
@@ -125,114 +87,120 @@ pub(crate) struct SlotRegistry {
 
 impl SlotRegistry {
     pub fn new(capacity: usize) -> Arc<Self> {
-        let mut slots = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            slots.push(Slot {
-                state: AtomicU64::new(TAG_NOT_LEADER),
-                waker: AtomicWaker::new(),
-                generation: AtomicU64::new(0),
-            });
-        }
+        let free = || Slot {
+            state: AtomicU64::new(FREE),
+            waker: AtomicWaker::new(),
+        };
         Arc::new(Self {
-            arena: slots.into_boxed_slice(),
+            arena: std::iter::repeat_with(free).take(capacity).collect(),
             cursor: AlignedCursor {
                 value: AtomicU64::new(0),
             },
         })
     }
 
+    /// `None`: every slot has a writer.
     #[inline]
     pub fn lease(&self) -> Option<SlotId> {
         let cap = self.arena.len() as u64;
         let start = self.cursor.value.fetch_add(1, Ordering::Relaxed);
-
-        for i in 0..cap {
-            let idx = ((start + i) % cap) as usize;
-            let slot = &self.arena[idx];
-
-            // A slot is free if its state is NOT SLOT_PENDING.
-            // When we lease it, we atomically move it to SLOT_PENDING.
-            let current = slot.state.load(Ordering::Acquire);
-            if current != SLOT_PENDING
-                && slot
-                    .state
-                    .compare_exchange(current, SLOT_PENDING, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                // Bump generation only on a successful lease. This is what
-                // lets notify_committed recognize and drop a notification
-                // meant for whoever held this slot before us.
-                let prev = slot.generation.fetch_add(1, Ordering::AcqRel);
-                let gen = prev.wrapping_add(1) as u32;
-                return Some(SlotId::new(idx as u32, gen));
+        (0..cap).find_map(|i| {
+            let index = (start.wrapping_add(i) % cap) as u32;
+            let state = &self.arena[index as usize].state;
+            let free = state.load(Ordering::Relaxed);
+            if free & TAG != FREE {
+                return None;
             }
-        }
-        None
+            let id = SlotId::new(index, (free as u32).wrapping_add(1));
+            state
+                .compare_exchange(free, id.waiting(), Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+                .then_some(id)
+        })
     }
 
+    /// Give a slot back, once, by the writer that leased it.
     #[inline]
     pub fn release(&self, id: SlotId) {
-        // Technically, notify_committed/notify_error already moves state away from SLOT_PENDING.
-        // Release is mainly for cleanup if a proposal never reaches the raft task.
-        //
-        // Generation is deliberately NOT bumped here — only lease() advances
-        // it, so a proposal still in flight for this slot_id remains
-        // recognizable as stale even after a later lease() reuses the slot.
+        let state = &self.arena[id.index()].state;
+        state.store(FREE | id.waiting(), Ordering::Release);
+    }
+
+    /// The answer, if there is one. Only for the writer that has the slot.
+    #[inline]
+    pub(super) fn answer(&self, id: SlotId) -> Option<Result<LogIndex, RaftError>> {
+        let state = self.arena[id.index()].state.load(Ordering::Acquire);
+        match state & TAG {
+            COMMITTED => Some(Ok(LogIndex(state & !TAG))),
+            NOT_LEADER => Some(Err(RaftError::NotLeader { leader_hint: None })),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn waker(&self, id: SlotId) -> &AtomicWaker {
+        &self.arena[id.index()].waker
+    }
+
+    /// Whether the writer still waits, or gave up.
+    #[inline]
+    pub(super) fn is_waiting(&self, id: SlotId) -> bool {
+        self.arena[id.index()].state.load(Ordering::Acquire) == id.waiting()
+    }
+
+    #[inline]
+    pub(super) fn notify_committed(&self, id: SlotId, index: LogIndex) {
+        debug_assert!(index.0 & TAG == 0, "LogIndex exceeds encodable range");
+        self.notify(id, COMMITTED | (index.0 & !TAG));
+    }
+
+    #[inline]
+    pub(super) fn notify_error(&self, id: SlotId) {
+        self.notify(id, NOT_LEADER);
+    }
+
+    #[inline]
+    fn notify(&self, id: SlotId, answer: u64) {
         let slot = &self.arena[id.index()];
-        if slot.state.load(Ordering::Acquire) == SLOT_PENDING {
-            slot.state.store(TAG_NOT_LEADER, Ordering::Release);
-        }
-    }
-
-    #[inline]
-    pub(super) fn get(&self, id: SlotId) -> SlotRef<'_> {
-        SlotRef {
-            slot: &self.arena[id.index()],
-            expected_generation: id.generation(),
+        let told =
+            slot.state
+                .compare_exchange(id.waiting(), answer, Ordering::AcqRel, Ordering::Relaxed);
+        if told.is_ok() {
+            slot.waker.wake();
         }
     }
 }
 
-/// A borrowed [`Slot`] paired with the generation its [`SlotId`] was leased
-/// at.
-///
-/// Derefs to `Slot` for read-only field access (state polling in
-/// WriteFuture), but shadows `notify_committed`/`notify_error` with
-/// generation-checked versions: once the slot has been leased again by a
-/// newer writer, notifications addressed to this (now stale) generation are
-/// silently dropped instead of corrupting the new lessee's result.
-pub(super) struct SlotRef<'a> {
-    slot: &'a Slot,
-    expected_generation: u32,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl<'a> std::ops::Deref for SlotRef<'a> {
-    type Target = Slot;
-
-    fn deref(&self) -> &Slot {
-        self.slot
-    }
-}
-
-impl<'a> SlotRef<'a> {
-    #[inline]
-    fn is_current(&self) -> bool {
-        self.slot.generation.load(Ordering::Acquire) as u32 == self.expected_generation
+    #[test]
+    fn a_slot_is_taken_until_its_writer_has_read_the_answer() {
+        let slots = SlotRegistry::new(1);
+        let first = slots.lease().expect("it is free");
+        slots.notify_committed(first, LogIndex(7));
+        assert!(
+            slots.lease().is_none(),
+            "the next one would get the answer of the first"
+        );
+        assert!(matches!(slots.answer(first), Some(Ok(LogIndex(7)))));
+        slots.release(first);
+        assert!(slots.lease().is_some());
     }
 
-    #[inline]
-    pub(super) fn notify_committed(&self, index: LogIndex) {
-        if self.is_current() {
-            self.slot.store_committed(index);
-        }
-        // else: stale waiter — the slot has since been leased by another
-        // writer, so delivering this commit would hand out the wrong index.
-    }
-
-    #[inline]
-    pub(super) fn notify_error(&self) {
-        if self.is_current() {
-            self.slot.store_error();
-        }
+    #[test]
+    fn an_answer_does_not_reach_the_next_writer() {
+        let slots = SlotRegistry::new(1);
+        let gone = slots.lease().expect("it is free");
+        slots.release(gone);
+        slots.notify_committed(gone, LogIndex(7));
+        let next = slots.lease().expect("it is free again");
+        slots.notify_error(gone);
+        assert!(slots.answer(next).is_none());
+        assert_eq!(
+            (slots.is_waiting(gone), slots.is_waiting(next)),
+            (false, true)
+        );
     }
 }

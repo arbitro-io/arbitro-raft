@@ -197,8 +197,8 @@ where
     ///
     /// Safe to call more than once — subsequent calls are no-ops. Without
     /// this, `WriteFuture`s parked on slots for proposals still sitting in
-    /// `client_rx` or `commit_waiters` would poll `SLOT_PENDING` forever
-    /// once the run loop stops ticking.
+    /// `client_rx` or `commit_waiters` would wait forever once the run loop
+    /// stops ticking.
     pub fn stop(&mut self) {
         if self.stopped {
             return;
@@ -210,7 +210,7 @@ where
         // below.
         self.client_rx.close();
         while let Ok(proposal) = self.client_rx.try_recv() {
-            self.registry.get(proposal.slot_id).notify_error();
+            self.registry.notify_error(proposal.slot_id);
         }
         self.fail_commit_waiters();
     }

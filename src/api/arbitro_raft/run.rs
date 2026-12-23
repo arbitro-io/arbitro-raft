@@ -4,7 +4,7 @@ use futures::FutureExt;
 
 use crate::{LogIndex, RaftError, RaftStorage, RaftTransport, StateMachine};
 
-use super::client::CommitWaiter;
+use super::client::{ClientProposal, CommitWaiter};
 use super::ArbitroRaft;
 
 // ---------------------------------------------------------------------------
@@ -313,18 +313,8 @@ where
         // 1. Drain inbound client proposals → pending_batch + pending_slots.
         //    NOTE: do NOT clear first — items may have been pushed by the idle-path select
         //    arm on the previous tick; clearing would drop slots without notifying clients.
-        let limit = self.node.config.limits.append_batch_entries;
         if !transferring {
-            while self.pending_batch.len() < limit {
-                match self.client_rx.try_recv() {
-                    Ok(p) => {
-                        self.pending_batch.push(p.payload);
-                        self.pending_slots.push(p.slot_id);
-                    }
-                    Err(_) => break,
-                }
-            }
-
+            self.take_proposals();
             if !self.pending_batch.is_empty() {
                 self.replicate_pending().await?;
             }
@@ -417,16 +407,10 @@ where
             // never loses a proposal.
             proposal = self.client_rx.recv().fuse() => {
                 if let Some(p) = proposal {
-                    self.pending_batch.push(p.payload);
-                    self.pending_slots.push(p.slot_id);
+                    self.take_proposal(p);
                     // Drain all remaining proposals in one shot — form the full batch
                     // immediately so we replicate below without waiting for the next tick.
-                    while self.pending_batch.len() < limit {
-                        match self.client_rx.try_recv() {
-                            Ok(p2) => { self.pending_batch.push(p2.payload); self.pending_slots.push(p2.slot_id); }
-                            Err(_) => break,
-                        }
-                    }
+                    self.take_proposals();
                 }
                 // Fall through — replicate the batch formed above.
             }
@@ -438,6 +422,25 @@ where
         }
 
         Ok(())
+    }
+
+    /// Move what the mailbox holds to the pending batch, up to a full one.
+    fn take_proposals(&mut self) {
+        while self.pending_batch.len() < self.node.config.limits.append_batch_entries {
+            match self.client_rx.try_recv() {
+                Ok(proposal) => self.take_proposal(proposal),
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// A proposal can wait for long on a node that does not lead. If its writer
+    /// gave up meanwhile, it was told that nothing happened.
+    fn take_proposal(&mut self, proposal: ClientProposal) {
+        if self.registry.is_waiting(proposal.slot_id) {
+            self.pending_batch.push(proposal.payload);
+            self.pending_slots.push(proposal.slot_id);
+        }
     }
 
     /// Replicate `pending_batch`, pair results with `pending_slots` → `commit_waiters`.
@@ -468,7 +471,7 @@ where
             }
             Err(e) => {
                 for slot_id in self.pending_slots.drain(..) {
-                    self.registry.get(slot_id).notify_error();
+                    self.registry.notify_error(slot_id);
                 }
                 self.pending_batch.clear();
                 return Err(e);
@@ -612,7 +615,7 @@ where
             .is_some_and(|w| w.index <= commit_index)
         {
             for w in self.commit_waiters.drain(..) {
-                self.registry.get(w.slot_id).notify_committed(w.index);
+                self.registry.notify_committed(w.slot_id, w.index);
             }
             return;
         }
@@ -622,7 +625,7 @@ where
         while i < self.commit_waiters.len() {
             if self.commit_waiters[i].index <= commit_index {
                 let w = self.commit_waiters.swap_remove(i);
-                self.registry.get(w.slot_id).notify_committed(w.index);
+                self.registry.notify_committed(w.slot_id, w.index);
             } else {
                 i += 1;
             }
@@ -632,7 +635,7 @@ where
     /// Fail all pending commit_waiters — called on step-down.
     pub(super) fn fail_commit_waiters(&mut self) {
         for w in self.commit_waiters.drain(..) {
-            self.registry.get(w.slot_id).notify_error();
+            self.registry.notify_error(w.slot_id);
         }
     }
 
